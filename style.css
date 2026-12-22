@@ -119,3 +119,10 @@ footer {
   font-size: 0.8rem;
   color: var(--sub);
 }
+
+pre {
+  background: var(--card);
+  padding: 1rem;
+  border-radius: 8px;
+  overflow-x: auto;
+}
