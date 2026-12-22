@@ -1,36 +1,36 @@
-<h1>파드를 지우면 DB가 비던 Dependency-Track, PVC와 Argo CD로 고치기</h1>
+<h1>My Dependency-Track database was wiped on every pod restart: fixing it with a PVC and Argo CD</h1>
 <p class="meta">Kubernetes · 2026-12-22</p>
 
-<p>Dependency-Track(이하 DT)의 PostgreSQL 파드를 죽였다 살리면 데이터가 전부 사라졌다. 원인을 찾고, 볼륨을 붙이고, 손으로 하던 Helm 설치를 Argo CD로 옮기면서 겪은 일을 정리한다. 호스트명, 주소, 계정 값은 지우거나 예시로 바꿨다.</p>
+<p>Whenever I killed the PostgreSQL pod behind Dependency-Track (DT) and it came back, all data was gone. These are my notes on finding the cause, attaching a volume, and moving a hand-run Helm install to Argo CD. Hostnames, addresses and credentials are removed or replaced with examples.</p>
 
-<h2>1. 원인: DB에 볼륨이 없었다</h2>
-<p><code>kubectl get pvc</code>에는 DT 파일 저장소와 Trivy 캐시용 PVC만 있었다. postgres Deployment를 열어 보니 <code>volumeMounts</code>와 <code>volumes</code>가 아예 없었다. 데이터가 컨테이너 파일시스템에만 있었던 것이다.</p>
+<h2>1. Root cause: the database had no volume</h2>
+<p><code>kubectl get pvc</code> showed claims only for DT's file storage and the Trivy cache. The postgres Deployment had no <code>volumeMounts</code> and no <code>volumes</code>, so the data lived only in the container filesystem.</p>
 <pre><code>kubectl -n dependency-track get pvc
 kubectl -n dependency-track get deploy postgres -o yaml</code></pre>
-<p>이 Deployment는 Helm values의 <code>extraObjects</code>로 들어간 것이었고, 설치할 때 넘긴 values는 Git에 없었다. <code>helm get values &lt;릴리스&gt; -n &lt;네임스페이스&gt;</code>로 꺼낼 수 있었다. <code>-n</code>을 빼면 <code>release: not found</code>가 난다.</p>
+<p>The Deployment had been injected through <code>extraObjects</code> in the Helm values, and the values used at install time were not in Git. <code>helm get values &lt;release&gt; -n &lt;namespace&gt;</code> recovers them. Without <code>-n</code> you get <code>release: not found</code>.</p>
 
-<h2>2. PVC를 만드는 것만으로는 부족하다</h2>
-<p>PVC는 저장 공간 요청일 뿐이고, 파드가 마운트해야 쓰인다. <code>local-path</code>는 쓰는 파드가 생길 때까지 <code>Pending</code>인 것이 정상이다.</p>
+<h2>2. Creating a PVC is not enough</h2>
+<p>A PVC is only a request for storage; a pod has to mount it. With <code>local-path</code> it is normal for the claim to stay <code>Pending</code> until a pod uses it.</p>
 <pre><code># postgres Deployment
 strategy:
-  type: Recreate          # 같은 데이터 폴더를 두 파드가 동시에 쓰지 않도록
+  type: Recreate          # never two pods on the same data directory
 template:
   spec:
     containers:
       - name: postgres
         volumeMounts:
           - name: postgres-data
-            mountPath: /var/lib/postgresql   # postgres 18 이미지 기준
+            mountPath: /var/lib/postgresql   # for the postgres 18 image
     volumes:
       - name: postgres-data
         persistentVolumeClaim:
           claimName: postgres-data</code></pre>
-<p>볼륨을 붙인 새 파드는 빈 상태로 시작하므로 그 전에 덤프를 받아야 한다.</p>
+<p>A new pod with a fresh volume starts empty, so take a dump first.</p>
 <pre><code>kubectl -n dependency-track exec deploy/postgres -- \
   pg_dump -U &lt;user&gt; --clean --if-exists &lt;db&gt; &gt; backup.sql</code></pre>
 
-<h2>3. Helm 직접 설치에서 Argo CD로</h2>
-<p>values를 Git에 두고, Argo CD Application이 공식 OCI 차트와 함께 렌더링하게 했다. 관리 주체가 둘이 되지 않도록 기존 릴리스는 백업 후 <code>helm uninstall</code>하고 새로 설치했다.</p>
+<h2>3. From manual Helm to Argo CD</h2>
+<p>I put the values in Git and let an Argo CD Application render them with the official OCI chart. To avoid two owners for the same resources, back up, <code>helm uninstall</code> the old release, then install through Argo CD.</p>
 <pre><code>sources:
   - repoURL: ghcr.io/dependencytrack/helm-charts
     chart: dependency-track
@@ -42,11 +42,11 @@ template:
   - repoURL: https://git.example.com/infra/k8s.git
     targetRevision: main
     ref: values</code></pre>
-<p>Argo CD는 <code>helm.sh/resource-policy: keep</code>을 따르지 않으므로 PVC에는 다음 어노테이션도 넣었다.</p>
+<p>Argo CD does not honor <code>helm.sh/resource-policy: keep</code>, so I also annotated the PVC:</p>
 <pre><code>argocd.argoproj.io/sync-options: Prune=false</code></pre>
 
-<h2>4. 비밀값은 Secret 참조로</h2>
-<p>DB 계정과 KEK(저장 데이터를 암호화하는 키)는 Git에 넣지 않고 Secret을 미리 만들어 <code>existingSecret</code>으로 참조했다.</p>
+<h2>4. Secrets by reference</h2>
+<p>The DB account and the KEK (the key that encrypts stored secrets) stay out of Git. Create the Secrets first and point the chart at them with <code>existingSecret</code>.</p>
 <pre><code>database:
   existingSecret:
     name: dt-db
@@ -58,22 +58,22 @@ secretManagement:
       existingSecret:
         name: dt-kek
         key: key</code></pre>
-<p>이미 데이터가 있다면 KEK는 <b>기존 값을 그대로</b> 옮겨야 한다. 새로 설치할 때는 <code>openssl rand -base64 32</code>로 만든다.</p>
+<p>If you already have data, carry over the <b>existing</b> KEK. For a brand new install, generate one with <code>openssl rand -base64 32</code>.</p>
 
-<h2>5. 삽질: KEK must be 32 bytes, but is 8</h2>
-<p>Secret을 손으로 만들다가 값이 잘려 들어가 API 서버가 시작하지 못했다.</p>
+<h2>5. Pitfall: KEK must be 32 bytes, but is 8</h2>
+<p>I typed the Secret by hand, the value got truncated, and the API server would not start.</p>
 <pre><code>java.lang.IllegalStateException: KEK provided via
 dt.secret-management.database.kek must be 32 bytes, but is 8</code></pre>
-<p>base64로 32바이트면 44글자다. Secret을 다시 만들고 길이를 확인한 뒤 재시작했다.</p>
-<pre><code>kubectl -n dependency-track get secret dt-kek -o jsonpath='{.data.key}' | base64 -d | wc -c   # 44
+<p>32 bytes in base64 is 44 characters. Recreate the Secret, check the decoded length, restart.</p>
+<pre><code>kubectl -n dependency-track get secret dt-kek -o jsonpath='{.data.key}' | base64 -d | wc -c   # 32
 kubectl -n dependency-track rollout restart deploy/dt-dependency-track-api-server</code></pre>
-<p>이후 NVD 미러링 중에 <code>Failed to encode CPE ... Skipping</code> 경고가 스택 트레이스와 함께 쏟아졌는데, 괄호가 든 일부 버전 문자열을 건너뛴다는 <code>WARN</code>이었고 수집은 계속됐다.</p>
+<p>Later, NVD mirroring printed many <code>Failed to encode CPE ... Skipping</code> messages with stack traces. They are <code>WARN</code> level: some version strings containing parentheses are skipped and mirroring continues.</p>
 
-<h2>6. Jenkins 연동</h2>
-<p>새로 설치하고 백업을 복원하지 않으면 API 키를 다시 발급해야 한다. 파이프라인에서 <code>Could not find credentials entry with ID</code>가 났다면, Jenkins 크레덴셜(Secret text)의 ID가 파이프라인의 <code>credentialsId</code>와 글자까지 같은지 본다.</p>
+<h2>6. Jenkins</h2>
+<p>After a fresh install without restoring the backup you need a new API key. If the pipeline fails with <code>Could not find credentials entry with ID</code>, make sure the ID of the Jenkins "Secret text" credential matches <code>credentialsId</code> in the pipeline exactly.</p>
 
-<h2>7. 영구 저장 확인 방법</h2>
-<pre><code># 1) 데이터 개수 확인 → 2) 파드만 삭제 → 3) 다시 확인
+<h2>7. How to verify persistence</h2>
+<pre><code># 1) count rows  2) delete only the pod  3) count again
 kubectl -n dependency-track exec deploy/postgres -- psql -U &lt;user&gt; &lt;db&gt; -tc 'select count(*) from "PROJECT";'
 kubectl -n dependency-track delete pod -l app.kubernetes.io/component=postgres</code></pre>
-<p>PVC는 지우지 않는다. <code>local-path</code>는 노드 디스크라서 PVC가 있어도 백업은 따로 필요하다.</p>
+<p>Do not delete the PVC. <code>local-path</code> is just a directory on the node's disk, so you still need separate backups.</p>
